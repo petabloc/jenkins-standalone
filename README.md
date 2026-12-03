@@ -1,6 +1,6 @@
 # Jenkins Standalone
 
-Self-contained Jenkins installation with OpenJDK 21 (Temurin), Jenkins 2.580.3 LTS, and pre-installed plugins. Runs as daemon without root privileges.
+Self-contained Jenkins installation with OpenJDK 25 (Temurin), Jenkins 2.580.3 LTS, and pre-installed plugins. Runs as daemon without root privileges.
 
 ## Quick Start
 
@@ -127,7 +127,7 @@ On first launch, Jenkins displays setup wizard requiring initial admin password:
 
 ## Components
 
-- OpenJDK 21.0.13 (Temurin), Jenkins 2.580.3 LTS, pre-installed plugins
+- OpenJDK 25.0.5 (Temurin), Jenkins 2.580.3 LTS, pre-installed plugins
 - Version management and security scanning scripts  
 - Setup wizard creates admin user on first launch
 

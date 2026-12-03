@@ -8,7 +8,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 if command -v yq >/dev/null 2>&1; then
     JENKINS_VERSION=$(yq eval '.jenkins.version' "${PROJECT_DIR}/versions.yml")
 else
-    JENKINS_VERSION=$(grep -A5 "^jenkins:" "${PROJECT_DIR}/versions.yml" | grep "version:" | sed 's/.*version: *"\([^"]*\)".*/\1/')
+    JENKINS_VERSION=$(sed -n "/^jenkins:/,/^[a-zA-Z#]/p" "${PROJECT_DIR}/versions.yml" | grep -m1 "  version:" | sed 's/.*version: *"\([^"]*\)".*/\1/')
 fi
 
 JENKINS_URL="https://get.jenkins.io/war-stable/${JENKINS_VERSION}/jenkins.war"

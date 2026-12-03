@@ -84,6 +84,9 @@ jobs:
         retention-days: 30
 
   apply-security-updates:
+    permissions:
+      contents: write
+      pull-requests: write
     needs: check-versions
     if: needs.check-versions.outputs.updates-available == 'true' && (github.event.inputs.auto_apply == 'true' || needs.check-versions.outputs.security-critical == 'true')
     runs-on: ubuntu-latest
@@ -140,7 +143,11 @@ jobs:
           - [ ] Manual testing recommended before merge
           
           This PR was automatically created by the version monitoring workflow.
-        branch: security-updates-${{ github.run_number }}
+        # One rolling branch/PR: reruns update the existing PR instead of opening a new one
+        branch: automated-version-updates
+        add-paths: |
+          versions.yml
+          plugins.txt
         delete-branch: true
 
   notify-updates:

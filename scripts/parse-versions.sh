@@ -19,7 +19,7 @@ parse_yaml() {
             "JDK")
                 export JDK_VERSION=$(yq eval '.jdk.version' "$file")
                 export JDK_BUILD=$(yq eval '.jdk.build' "$file")
-                export JDK_HASH=$(yq eval '.jdk.hash' "$file")
+                export JDK_SHA256=$(yq eval '.jdk.sha256' "$file")
                 export JDK_URL_TEMPLATE=$(yq eval '.jdk.url_template' "$file")
                 ;;
             "JENKINS")
@@ -35,10 +35,10 @@ parse_yaml() {
         # Fallback to basic grep/sed parsing
         case "$prefix" in
             "JDK")
-                export JDK_VERSION=$(grep "version:" "$file" | head -1 | sed 's/.*version: *"\([^"]*\)".*/\1/')
-                export JDK_BUILD=$(grep "build:" "$file" | head -1 | sed 's/.*build: *"\([^"]*\)".*/\1/')
-                export JDK_HASH=$(grep "hash:" "$file" | head -1 | sed 's/.*hash: *"\([^"]*\)".*/\1/')
-                export JDK_URL_TEMPLATE=$(grep "url_template:" "$file" | head -1 | sed 's/.*url_template: *"\([^"]*\)".*/\1/')
+                export JDK_VERSION=$(sed -n '/^jdk:/,/^[a-zA-Z#]/p' "$file" | grep -m1 "  version:" | sed 's/.*version: *"\([^"]*\)".*/\1/')
+                export JDK_BUILD=$(sed -n '/^jdk:/,/^[a-zA-Z#]/p' "$file" | grep -m1 "  build:" | sed 's/.*build: *"\([^"]*\)".*/\1/')
+                export JDK_SHA256=$(sed -n '/^jdk:/,/^[a-zA-Z#]/p' "$file" | grep -m1 "  sha256:" | sed 's/.*sha256: *"\([^"]*\)".*/\1/')
+                export JDK_URL_TEMPLATE=$(sed -n '/^jdk:/,/^[a-zA-Z#]/p' "$file" | grep -m1 "url_template:" | sed 's/.*url_template: *"\([^"]*\)".*/\1/')
                 ;;
             "JENKINS")
                 export JENKINS_VERSION=$(sed -n '/^jenkins:/,/^[a-zA-Z]/p' "$file" | grep "version:" | sed 's/.*version: *"\([^"]*\)".*/\1/')
@@ -66,16 +66,16 @@ generate_plugins_txt() {
         # Use yq to extract plugin versions
         yq eval '.plugins | to_entries | .[] | .key + ":" + .value.version' "$VERSIONS_FILE" >> "$temp_file"
     else
-        # Fallback: extract plugin versions with grep/sed
-        sed -n '/^plugins:/,/^[a-zA-Z]/p' "$VERSIONS_FILE" | \
-        grep -E "^\s+[a-zA-Z0-9-]+:" | \
-        while IFS= read -r line; do
-            plugin_name=$(echo "$line" | sed 's/^\s*\([^:]*\):.*/\1/')
-            version=$(sed -n "/^\s*${plugin_name}:/,/^\s*[a-zA-Z]/p" "$VERSIONS_FILE" | grep "version:" | head -1 | sed 's/.*version: *"\([^"]*\)".*/\1/')
-            if [ -n "$version" ]; then
-                echo "${plugin_name}:${version}" >> "$temp_file"
-            fi
-        done
+        # Fallback: plugins are 2-space-indented keys under "plugins:" with a
+        # 4-space-indented "version:" line
+        awk '
+            /^[^ #]/ { in_plugins = ($0 == "plugins:"); next }
+            !in_plugins { next }
+            /^  [A-Za-z0-9._-]+:[ \t]*$/ { name = $1; sub(/:$/, "", name); next }
+            /^    version:/ && name != "" {
+                v = $0; sub(/^[^:]*:[ \t]*/, "", v); gsub(/"/, "", v)
+                print name ":" v; name = ""
+            }' "$VERSIONS_FILE" >> "$temp_file"
     fi
     
     mv "$temp_file" "$output_file"
@@ -115,7 +115,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
             check_versions_file && parse_yaml "$VERSIONS_FILE" "JDK"
             echo "JDK_VERSION=$JDK_VERSION"
             echo "JDK_BUILD=$JDK_BUILD"
-            echo "JDK_HASH=$JDK_HASH"
+            echo "JDK_SHA256=$JDK_SHA256"
             echo "JDK_URL_TEMPLATE=$JDK_URL_TEMPLATE"
             ;;
         "jenkins")

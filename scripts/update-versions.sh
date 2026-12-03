@@ -96,33 +96,34 @@ check_jdk_updates() {
     if command -v yq >/dev/null 2>&1; then
         current_version=$(yq eval '.jdk.version' "$VERSIONS_FILE")
     else
-        current_version=$(grep -A10 "^jdk:" "$VERSIONS_FILE" | grep "version:" | sed 's/.*version: *"\([^"]*\)".*/\1/')
+        current_version=$(sed -n '/^jdk:/,/^[a-zA-Z#]/p' "$VERSIONS_FILE" | grep -m1 "  version:" | sed 's/.*version: *"\([^"]*\)".*/\1/')
     fi
     
-    # For JDK 21, check for patch updates
-    local major_minor=$(echo "$current_version" | cut -d'.' -f1-2)
-    
+    # Query Eclipse Temurin (Adoptium) for the latest release of the current major version
+    local major
+    major=$(echo "$current_version" | cut -d'.' -f1)
+
     if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-        # Check GitHub releases for OpenJDK (this is a simplified check)
-        local latest_patch
-        local releases_json
-        releases_json=$(curl -s "https://api.github.com/repos/openjdk/jdk${major_minor}u/releases")
-        
-        # Check if we got a valid JSON array with at least one release
-        if echo "$releases_json" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1; then
-            latest_patch=$(echo "$releases_json" | jq -r '.[0].tag_name' | sed 's/jdk-//' | sed 's/+.*//')
-        else
-            warn "No JDK releases found in GitHub API response or API error"
-            log "JDK version check skipped: $current_version (considering current version up-to-date)"
-            log "JDK is up to date: $current_version"
+        local asset_json latest_version latest_build latest_sha
+        asset_json=$(curl -sf "https://api.adoptium.net/v3/assets/latest/${major}/hotspot?architecture=x64&image_type=jdk&os=linux" | jq -c '.[0]')
+
+        if [ -z "$asset_json" ] || [ "$asset_json" = "null" ]; then
+            warn "Unable to query Adoptium API; JDK version check skipped: $current_version"
             return 1
         fi
-        
-        if [ "$current_version" != "$latest_patch" ] && [ -n "$latest_patch" ] && [ "$latest_patch" != "null" ]; then
-            warn "JDK update available: $current_version -> $latest_patch"
+
+        # openjdk_version looks like "21.0.13.1+2-LTS"; strip the +build/-suffix
+        latest_version=$(echo "$asset_json" | jq -r '.version.openjdk_version' | sed 's/[+-].*//')
+        latest_build=$(echo "$asset_json" | jq -r '.version.build')
+        latest_sha=$(echo "$asset_json" | jq -r '.binary.package.checksum')
+
+        if [ -n "$latest_version" ] && [ "$latest_version" != "null" ] && [ "$current_version" != "$latest_version" ]; then
+            warn "JDK update available: $current_version -> $latest_version+$latest_build"
             echo "jdk_update_available=true" >> /tmp/update-status
             echo "jdk_current=$current_version" >> /tmp/update-status
-            echo "jdk_latest=$latest_patch" >> /tmp/update-status
+            echo "jdk_latest=$latest_version" >> /tmp/update-status
+            echo "jdk_latest_build=$latest_build" >> /tmp/update-status
+            echo "jdk_latest_sha256=$latest_sha" >> /tmp/update-status
             return 0
         else
             log "JDK is up to date: $current_version"
@@ -220,7 +221,7 @@ apply_updates() {
                         if command -v yq >/dev/null 2>&1; then
                             yq eval ".jenkins.version = \"$jenkins_latest\"" -i "$VERSIONS_FILE"
                         else
-                            sed -i "s/version: \"[^\"]*\"/version: \"$jenkins_latest\"/" "$VERSIONS_FILE"
+                            sed -i "/^jenkins:/,/^[a-zA-Z#]/ s/^\(  version: \)\"[^\"]*\"/\1\"$jenkins_latest\"/" "$VERSIONS_FILE"
                         fi
                         success "Updated Jenkins to version $jenkins_latest"
                         ((updates_applied++))
@@ -233,12 +234,12 @@ apply_updates() {
                     local jdk_latest
                     jdk_latest=$(grep "jdk_latest=" /tmp/update-status | cut -d'=' -f2)
                     if [ -n "$jdk_latest" ]; then
-                        if command -v yq >/dev/null 2>&1; then
-                            yq eval ".jdk.version = \"$jdk_latest\"" -i "$VERSIONS_FILE"
-                        else
-                            sed -i "/^jdk:/,/^[a-zA-Z]/ s/version: \"[^\"]*\"/version: \"$jdk_latest\"/" "$VERSIONS_FILE"
-                        fi
-                        success "Updated JDK to version $jdk_latest"
+                        local jdk_build jdk_sha
+                        jdk_build=$(grep "jdk_latest_build=" /tmp/update-status | cut -d'=' -f2)
+                        jdk_sha=$(grep "jdk_latest_sha256=" /tmp/update-status | cut -d'=' -f2)
+                        # version, build and checksum must change together or the download fails
+                        sed -i "/^jdk:/,/^[a-zA-Z#]/ { s/^\(  version: \)\"[^\"]*\"/\1\"$jdk_latest\"/; s/^\(  build: \)\"[^\"]*\"/\1\"$jdk_build\"/; s/^\(  sha256: \)\"[^\"]*\"/\1\"$jdk_sha\"/; }" "$VERSIONS_FILE"
+                        success "Updated JDK to version $jdk_latest+$jdk_build"
                         ((updates_applied++))
                     fi
                 fi

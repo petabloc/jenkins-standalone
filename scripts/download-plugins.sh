@@ -1,108 +1,77 @@
 #!/bin/bash
-# Note: Not using 'set -e' to allow individual plugin failures
+# Downloads the plugins listed in plugins.txt plus all of their required
+# (non-optional) transitive dependencies, resolved against the Jenkins update
+# center for the configured Jenkins core version. Every file is checked against
+# the SHA-256 published in the update center. Any failure fails the build.
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-
+VERSIONS_FILE="${PROJECT_DIR}/versions.yml"
 PLUGINS_DIR="${PROJECT_DIR}/plugins"
-JENKINS_PLUGINS_URL="https://updates.jenkins.io/download/plugins"
 PLUGINS_CONFIG="${PROJECT_DIR}/plugins.txt"
 
-# Generate plugins.txt from versions.yml if it doesn't exist or is older
-if [ ! -f "${PLUGINS_CONFIG}" ] || [ "${PROJECT_DIR}/versions.yml" -nt "${PLUGINS_CONFIG}" ]; then
+command -v jq >/dev/null 2>&1 || { echo "ERROR: jq is required to resolve plugin dependencies"; exit 1; }
+
+# Regenerate plugins.txt from versions.yml if it is missing or stale
+if [ ! -f "${PLUGINS_CONFIG}" ] || [ "${VERSIONS_FILE}" -nt "${PLUGINS_CONFIG}" ]; then
     echo "Generating plugins.txt from versions.yml..."
     "${SCRIPT_DIR}/parse-versions.sh" plugins
 fi
 
-echo "Downloading Jenkins plugins..."
+JENKINS_VERSION=$("${SCRIPT_DIR}/parse-versions.sh" jenkins | sed -n 's/^JENKINS_VERSION=//p')
+[ -n "$JENKINS_VERSION" ] || { echo "ERROR: could not determine Jenkins version"; exit 1; }
 
-# Create plugins directory if it doesn't exist
-mkdir -p "${PLUGINS_DIR}"
+UC_URL="https://updates.jenkins.io/dynamic-stable-${JENKINS_VERSION}/update-center.actual.json"
+UC_FILE="${PROJECT_DIR}/tmp/update-center.json"
+mkdir -p "${PROJECT_DIR}/tmp" "${PLUGINS_DIR}"
+rm -f "${PLUGINS_DIR}"/*.hpi
 
-# Function to download a plugin with retry logic
-download_plugin() {
-    local plugin_id="$1"
-    local version="$2"
-    local filename="${plugin_id}.hpi"
-    local url="${JENKINS_PLUGINS_URL}/${plugin_id}/${version}/${filename}"
-    local output_path="${PLUGINS_DIR}/${filename}"
-    
-    echo "Downloading ${plugin_id}:${version}..."
-    
-    # Handle "latest" version directly
-    if [ "$version" = "latest" ]; then
-        local latest_url="${JENKINS_PLUGINS_URL}/${plugin_id}/latest/${filename}"
-        if ! curl -L --fail -o "${output_path}" "${latest_url}" 2>/dev/null; then
-            echo "  ERROR: Failed to download ${plugin_id} (latest)"
-            return 1
-        fi
-    else
-        # Try with specific version first, fallback to latest if version fails
-        if ! curl -L --fail -o "${output_path}" "${url}" 2>/dev/null; then
-            echo "  Version ${version} not found, trying latest..."
-            local latest_url="${JENKINS_PLUGINS_URL}/${plugin_id}/latest/${filename}"
-            if ! curl -L --fail -o "${output_path}" "${latest_url}" 2>/dev/null; then
-                echo "  ERROR: Failed to download ${plugin_id}"
-                return 1
-            fi
-        fi
+echo "Fetching update center metadata for Jenkins ${JENKINS_VERSION}..."
+curl -L -f --retry 3 -s -o "$UC_FILE" "$UC_URL" || { echo "ERROR: could not fetch $UC_URL"; exit 1; }
+jq -e '.plugins' "$UC_FILE" >/dev/null || { echo "ERROR: unexpected update center format"; exit 1; }
+
+# Top-level plugins: names from plugins.txt (the version column is informational)
+mapfile -t REQUESTED < <(grep -v '^[[:space:]]*#' "$PLUGINS_CONFIG" | grep -v '^[[:space:]]*$' | cut -d: -f1)
+
+# Resolve transitive required dependencies (breadth-first)
+declare -A SEEN=()
+QUEUE=("${REQUESTED[@]}")
+while [ ${#QUEUE[@]} -gt 0 ]; do
+    name="${QUEUE[0]}"; QUEUE=("${QUEUE[@]:1}")
+    [ -n "${SEEN[$name]:-}" ] && continue
+    if ! jq -e --arg n "$name" '.plugins[$n]' "$UC_FILE" >/dev/null; then
+        echo "ERROR: plugin '$name' not found in the update center for Jenkins ${JENKINS_VERSION}"
+        exit 1
     fi
-    
-    echo "  Downloaded ${plugin_id} successfully"
-}
+    SEEN[$name]=1
+    while IFS= read -r dep; do
+        [ -n "$dep" ] && QUEUE+=("$dep")
+    done < <(jq -r --arg n "$name" '.plugins[$n].dependencies[] | select(.optional == false) | .name' "$UC_FILE")
+done
 
-# Check if plugins.txt exists
-if [ ! -f "${PLUGINS_CONFIG}" ]; then
-    echo "ERROR: plugins.txt configuration file not found at ${PLUGINS_CONFIG}"
+echo "Resolved ${#SEEN[@]} plugins (${#REQUESTED[@]} requested + dependencies)"
+
+FAILED=0
+for name in $(printf '%s\n' "${!SEEN[@]}" | sort); do
+    version=$(jq -r --arg n "$name" '.plugins[$n].version' "$UC_FILE")
+    url=$(jq -r --arg n "$name" '.plugins[$n].url' "$UC_FILE")
+    want=$(jq -r --arg n "$name" '.plugins[$n].sha256' "$UC_FILE" | base64 -d | od -An -tx1 | tr -d ' \n')
+    out="${PLUGINS_DIR}/${name}.hpi"
+
+    if ! curl -L -f --retry 3 -s -o "$out" "$url"; then
+        echo "  ERROR: failed to download ${name}:${version}"; FAILED=$((FAILED + 1)); continue
+    fi
+    got=$(sha256sum "$out" | cut -d' ' -f1)
+    if [ "$got" != "$want" ]; then
+        echo "  ERROR: checksum mismatch for ${name}:${version}"; rm -f "$out"; FAILED=$((FAILED + 1)); continue
+    fi
+    echo "  ${name}:${version}"
+done
+
+if [ "$FAILED" -gt 0 ]; then
+    echo "ERROR: ${FAILED} plugin(s) failed to download or verify"
     exit 1
 fi
 
-echo "Reading plugin configuration from ${PLUGINS_CONFIG}..."
-
-# Parse plugins.txt and download enabled plugins
-FAILED_PLUGINS=()
-SUCCESS_COUNT=0
-
-while IFS= read -r line; do
-    # Skip empty lines and comments
-    if [[ -z "$line" ]] || [[ "$line" =~ ^[[:space:]]*# ]]; then
-        continue
-    fi
-    
-    # Parse plugin:version format
-    if [[ "$line" =~ ^([^:]+):([^[:space:]]+)[[:space:]]*$ ]]; then
-        plugin_id="${BASH_REMATCH[1]}"
-        version="${BASH_REMATCH[2]}"
-        
-        if download_plugin "$plugin_id" "$version"; then
-            ((SUCCESS_COUNT++))
-        else
-            FAILED_PLUGINS+=("$plugin_id:$version")
-        fi
-    else
-        echo "  WARNING: Invalid plugin format: $line"
-    fi
-done < "${PLUGINS_CONFIG}"
-
-echo ""
-echo "Plugin download summary:"
-echo "  Successful: ${SUCCESS_COUNT}"
-echo "  Failed: ${#FAILED_PLUGINS[@]}"
-
-if [ ${#FAILED_PLUGINS[@]} -gt 0 ]; then
-    echo ""
-    echo "Failed plugins:"
-    for plugin in "${FAILED_PLUGINS[@]}"; do
-        echo "  - $plugin"
-    done
-    echo ""
-    echo "WARNING: Some plugins failed to download. The build will continue."
-    echo "You may need to install these plugins manually after Jenkins starts."
-fi
-
-echo ""
-echo "Jenkins plugins download completed"
-echo "Total plugins in directory: $(ls -1 "${PLUGINS_DIR}"/*.hpi 2>/dev/null | wc -l)"
-
-# Always exit successfully - plugin failures shouldn't break the build
-exit 0
+echo "Total plugins in directory: $(ls -1 "${PLUGINS_DIR}"/*.hpi | wc -l)"
